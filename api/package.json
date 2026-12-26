@@ -2,7 +2,7 @@
   "name": "block-puzzle-api",
   "version": "1.0.0",
   "private": true,
-  "description": "Azure Functions (v4 programming model) API for the 1010! block puzzle global leaderboard, backed by Azure Table Storage.",
+  "description": "Azure Functions (v4 programming model) API for the Block Puzzle Ad Free leaderboard and client error log, backed by Azure Table Storage.",
   "main": "src/functions/*.js",
   "scripts": {
     "start": "func start",

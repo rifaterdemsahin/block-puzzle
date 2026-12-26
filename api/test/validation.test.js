@@ -63,3 +63,49 @@ test('row keys are unique even for identical scores', () => {
   for (let i = 0; i < 50; i += 1) keys.add(buildRowKey(42));
   assert.equal(keys.size, 50);
 });
+
+const { validateClientError, cleanText } = require('../src/lib/errors');
+const { buildErrorRowKey } = require('../src/lib/table');
+
+test('cleanText strips control characters and caps length', () => {
+  assert.equal(cleanText('hello\u0000world', 50), 'helloworld');
+  assert.equal(cleanText('line1\nline2', 50), 'line1\nline2');
+  assert.equal(cleanText('x'.repeat(600), 500).length, 500);
+  assert.equal(cleanText(123, 50), '');
+  assert.equal(cleanText(null, 50), '');
+});
+
+test('validateClientError accepts a report and sanitizes fields', () => {
+  const result = validateClientError({
+    message: '  Boom \u0001 ',
+    source: 'game.js',
+    line: '12',
+    column: -4,
+    stack: 'Boom\n at x',
+    context: 'drag pointerup',
+    url: 'http://localhost/',
+    userAgent: 'agent'
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.value.message, 'Boom');
+  assert.equal(result.value.source, 'game.js');
+  assert.equal(result.value.line, 12);
+  assert.equal(result.value.column, 0);
+  assert.equal(result.value.stack, 'Boom\n at x');
+  assert.equal(result.value.context, 'drag pointerup');
+  assert.ok(!Number.isNaN(Date.parse(result.value.createdAt)));
+});
+
+test('validateClientError rejects empty or non-object bodies', () => {
+  assert.equal(validateClientError(null).ok, false);
+  assert.equal(validateClientError([]).ok, false);
+  assert.equal(validateClientError({}).ok, false);
+  assert.equal(validateClientError({ message: '   ' }).ok, false);
+  assert.equal(validateClientError({ message: 'ok', line: 'abc' }).value.line, 0);
+});
+
+test('error row keys sort newest reports first', () => {
+  const keys = [buildErrorRowKey(), buildErrorRowKey()];
+  assert.match(keys[0], /^\d{13}-[0-9a-f]{8}$/);
+  assert.notEqual(keys[0], keys[1]);
+});

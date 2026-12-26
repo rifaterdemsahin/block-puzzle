@@ -1,0 +1,17 @@
+{
+  "name": "block-puzzle-ad-free",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Block Puzzle Ad Free — a polished browser block puzzle with a Node.js API for global high scores and client error reporting, deployable to Fly.io, Azure Static Web Apps and GitHub Pages.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@azure/data-tables": "^13.3.0"
+  }
+}

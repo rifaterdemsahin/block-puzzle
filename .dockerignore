@@ -1,0 +1,15 @@
+.git
+.github
+.gitignore
+node_modules
+api/node_modules
+api/local.settings.json
+.azurite
+.azurite-debug.log
+test
+*.log
+.DS_Store
+README.md
+Dockerfile
+fly.toml
+.dockerignore

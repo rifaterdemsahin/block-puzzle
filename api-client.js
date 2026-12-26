@@ -144,6 +144,40 @@
         }
         return { ok: true, status: result.status, offline: false, error: null, data: scores };
       });
+    },
+
+    // Best-effort client error reporting to the backend error log
+    // (POST /api/client-errors). Skipped on static deployments without an API.
+    reportError: function (payload) {
+      if (isOfflineDeployment) return;
+      try {
+        var info = payload || {};
+        var body = JSON.stringify({
+          message: String(info.message || 'Unknown client error').slice(0, 500),
+          source: String(info.source || 'client').slice(0, 300),
+          line: Number(info.line) || 0,
+          column: Number(info.column) || 0,
+          stack: String(info.stack || '').slice(0, 4000),
+          context: String(info.context || '').slice(0, 300),
+          url: String(info.url || window.location.href).slice(0, 500),
+          userAgent: String(window.navigator.userAgent || '').slice(0, 400)
+        });
+
+        if (typeof navigator.sendBeacon === 'function' && !API_BASE) {
+          var blob = new Blob([body], { type: 'application/json' });
+          if (navigator.sendBeacon('/api/client-errors', blob)) return;
+        }
+
+        fetch(API_BASE + '/api/client-errors', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: body,
+          keepalive: true,
+          cache: 'no-store'
+        }).catch(function () {});
+      } catch (error) {
+        /* never let diagnostics break gameplay */
+      }
     }
   };
 })();

@@ -61,6 +61,23 @@
       .trim();
   }
 
+  // Sends unexpected runtime errors (including drag & drop failures) to the backend
+  // error log when the API is available. Never throws and never blocks gameplay.
+  function reportClientError(error, context) {
+    try {
+      if (!window.ApiClient || typeof window.ApiClient.reportError !== 'function') return;
+      var message = error && error.message ? error.message : String(error || 'Unknown error');
+      window.ApiClient.reportError({
+        message: message,
+        source: 'game.js',
+        stack: error && error.stack ? error.stack : '',
+        context: context || ''
+      });
+    } catch (ignored) {
+      /* error reporting must never break the game */
+    }
+  }
+
   function readStorage(key) {
     try {
       return window.localStorage.getItem(key);
@@ -97,7 +114,7 @@
   }
 
   /* ------------------------------------------------------------------ *
-   *  Pieces — 1010! shapes with a distinct flat colour per shape family
+   *  Pieces — block puzzle shapes with a distinct flat colour per shape family
    * ------------------------------------------------------------------ */
 
   function normalizeCells(cells) {
@@ -559,7 +576,10 @@
 
     addScore(shape.size);
     updateBestLive();
-    resolveBoard();
+    resolveBoard().catch(function (error) {
+      reportClientError(error, 'resolveBoard');
+      state.busy = false;
+    });
   }
 
   async function resolveBoard() {
@@ -618,8 +638,10 @@
   }
 
   /* ------------------------------------------------------------------ *
-   *  Drag & drop (pointer events: mouse, touch, pen)
+   *  Drag & drop — pointer events with mouse/touch fallbacks
    * ------------------------------------------------------------------ */
+
+  var supportsPointerEvents = typeof window.PointerEvent === 'function';
 
   function measureBoard() {
     var first = cells[0].getBoundingClientRect();
@@ -663,18 +685,20 @@
     return element;
   }
 
-  function startDrag(event, slot, pieceEl) {
-    var shape = state.tray[slot];
-    if (!shape) return;
-
+  function startDrag(input, slot, shape, pieceEl) {
     var metrics = measureBoard();
     var pieceRect = pieceEl.getBoundingClientRect();
-    var isTouch = event.pointerType !== 'mouse';
+    var pointerType = input.pointerType || 'mouse';
+    var isTouch = pointerType === 'touch' || pointerType === 'pen';
     var floatW = shape.cols * metrics.cellSize + (shape.cols - 1) * metrics.gap;
     var floatH = shape.rows * metrics.cellSize + (shape.rows - 1) * metrics.gap;
 
-    var grabX = clamp((event.clientX - pieceRect.left) / Math.max(1, pieceRect.width), 0, 1);
-    var grabY = clamp((event.clientY - pieceRect.top) / Math.max(1, pieceRect.height), 0, 1);
+    // Keep the grab point when the player grabs the piece itself. If they grab the
+    // surrounding slot (larger hit area), centre the piece under their finger.
+    var rawX = (input.clientX - pieceRect.left) / Math.max(1, pieceRect.width);
+    var rawY = (input.clientY - pieceRect.top) / Math.max(1, pieceRect.height);
+    var grabX = rawX < 0 || rawX > 1 ? 0.5 : clamp(rawX, 0, 1);
+    var grabY = rawY < 0 || rawY > 1 ? 0.5 : clamp(rawY, 0, 1);
 
     var floatEl = buildFloatingPiece(shape, 'fblock', metrics, 'float');
     dragLayerEl.appendChild(floatEl);
@@ -686,47 +710,88 @@
     pieceEl.classList.add('is-dragging');
 
     drag = {
-      pointerId: event.pointerId,
+      pointerId: input.pointerId,
+      pointerType: pointerType,
       slot: slot,
       shape: shape,
       pieceEl: pieceEl,
       floatEl: floatEl,
       ghostEl: ghostEl,
-      metrics: metrics,
       floatW: floatW,
       floatH: floatH,
       grabX: grabX,
       grabY: grabY,
       isTouch: isTouch,
-      lift: isTouch ? metrics.cellSize * 1.05 + 14 : 0,
+      lift: 0,
       target: null
     };
 
     bindDragListeners();
-    updateDrag(event.clientX, event.clientY);
+    updateDrag(input.clientX, input.clientY);
+  }
+
+  function targetForPosition(shape, floatLeft, floatTop, metrics) {
+    var col = Math.round((floatLeft - metrics.originLeft) / metrics.pitchX);
+    var row = Math.round((floatTop - metrics.originTop) / metrics.pitchY);
+
+    if (canPlace(shape, row, col)) return { row: row, col: col };
+
+    // Dropping on top of existing blocks is always invalid — the piece goes back
+    // to the tray. Only a placement that pokes a fraction of a cell over the board
+    // edge gets a second chance at the nearest in-bounds cells.
+    var outOfBounds = row < 0 || col < 0 || row + shape.rows > BOARD_SIZE || col + shape.cols > BOARD_SIZE;
+    if (!outOfBounds) return null;
+    if (row < -1 || row > BOARD_SIZE || col < -1 || col > BOARD_SIZE) return null;
+
+    var nudges = [
+      [0, -1], [0, 1], [-1, 0], [1, 0],
+      [-1, -1], [-1, 1], [1, -1], [1, 1]
+    ];
+    var best = null;
+    var bestDistance = Infinity;
+
+    for (var i = 0; i < nudges.length; i += 1) {
+      var r = row + nudges[i][0];
+      var c = col + nudges[i][1];
+      if (!canPlace(shape, r, c)) continue;
+      var dr = (r - row) * metrics.pitchY;
+      var dc = (c - col) * metrics.pitchX;
+      var distance = dr * dr + dc * dc;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = { row: r, col: c };
+      }
+    }
+    return best;
   }
 
   function updateDrag(clientX, clientY) {
     if (!drag) return;
-    var metrics = drag.metrics;
+
+    // Re-measure on every move so the drop target stays accurate after scrolls,
+    // resizes, zoom changes or mobile browser chrome collapsing.
+    var metrics = measureBoard();
     var shape = drag.shape;
+
+    if (drag.isTouch && !drag.lift) {
+      drag.lift = metrics.cellSize * 1.05 + 14;
+    }
 
     var left = clientX - drag.grabX * drag.floatW;
     var top = drag.isTouch ? clientY - drag.floatH - drag.lift : clientY - drag.grabY * drag.floatH;
 
     drag.floatEl.style.transform = 'translate3d(' + left + 'px, ' + top + 'px, 0)';
 
-    var col = Math.round((left - metrics.originLeft) / metrics.pitchX);
-    var row = Math.round((top - metrics.originTop) / metrics.pitchY);
+    var target = targetForPosition(shape, left, top, metrics);
 
-    if (canPlace(shape, row, col)) {
-      drag.target = { row: row, col: col };
+    if (target) {
+      drag.target = target;
       drag.ghostEl.hidden = false;
       drag.ghostEl.style.transform =
         'translate3d(' +
-        (metrics.relLeft + col * metrics.pitchX) +
+        (metrics.relLeft + target.col * metrics.pitchX) +
         'px, ' +
-        (metrics.relTop + row * metrics.pitchY) +
+        (metrics.relTop + target.row * metrics.pitchY) +
         'px, 0)';
     } else {
       drag.target = null;
@@ -737,51 +802,169 @@
   function onPointerMove(event) {
     if (!drag || event.pointerId !== drag.pointerId) return;
     if (event.cancelable) event.preventDefault();
-    updateDrag(event.clientX, event.clientY);
+    try {
+      updateDrag(event.clientX, event.clientY);
+    } catch (error) {
+      reportClientError(error, 'drag pointermove');
+      cancelDrag();
+    }
   }
 
   function onPointerUp(event) {
     if (!drag || event.pointerId !== drag.pointerId) return;
-    var current = drag;
-    updateDrag(event.clientX, event.clientY);
-    var target = current.target;
-
-    unbindDragListeners();
-    drag = null;
-
-    if (target) {
-      current.ghostEl.remove();
-      current.floatEl.remove();
-      current.pieceEl.classList.remove('is-dragging');
-      placeFromTray(current.slot, current.shape, target.row, target.col);
-    } else {
-      returnPieceToTray(current);
+    try {
+      updateDrag(event.clientX, event.clientY);
+    } catch (error) {
+      reportClientError(error, 'drag pointerup');
+      cancelDrag();
+      return;
     }
+    finishDrag(true);
   }
 
   function onPointerCancel(event) {
     if (!drag) return;
     if (event && event.pointerId !== undefined && event.pointerId !== drag.pointerId) return;
-    var current = drag;
-    unbindDragListeners();
-    drag = null;
-    returnPieceToTray(current);
+    finishDrag(false);
+  }
+
+  function findTouch(list, id) {
+    if (!list) return null;
+    for (var i = 0; i < list.length; i += 1) {
+      if (list[i].identifier === id) return list[i];
+    }
+    return null;
+  }
+
+  function onFallbackMouseMove(event) {
+    if (!drag || drag.pointerType !== 'mouse') return;
+    try {
+      updateDrag(event.clientX, event.clientY);
+    } catch (error) {
+      reportClientError(error, 'mousemove drag');
+      cancelDrag();
+    }
+  }
+
+  function onFallbackMouseUp(event) {
+    if (!drag || drag.pointerType !== 'mouse') return;
+    try {
+      updateDrag(event.clientX, event.clientY);
+    } catch (error) {
+      reportClientError(error, 'mouseup drag');
+      cancelDrag();
+      return;
+    }
+    finishDrag(true);
+  }
+
+  function onFallbackTouchMove(event) {
+    if (!drag || drag.pointerType !== 'touch') return;
+    var point = findTouch(event.changedTouches, drag.pointerId) || findTouch(event.touches, drag.pointerId);
+    if (!point) return;
+    if (event.cancelable) event.preventDefault();
+    try {
+      updateDrag(point.clientX, point.clientY);
+    } catch (error) {
+      reportClientError(error, 'touchmove drag');
+      cancelDrag();
+    }
+  }
+
+  function onFallbackTouchEnd(event) {
+    if (!drag || drag.pointerType !== 'touch') return;
+    var point = findTouch(event.changedTouches, drag.pointerId);
+    if (!point) return;
+    try {
+      updateDrag(point.clientX, point.clientY);
+    } catch (error) {
+      reportClientError(error, 'touchend drag');
+      cancelDrag();
+      return;
+    }
+    finishDrag(true);
+  }
+
+  function onFallbackTouchCancel(event) {
+    if (!drag || drag.pointerType !== 'touch') return;
+    if (!findTouch(event.changedTouches, drag.pointerId)) return;
+    finishDrag(false);
+  }
+
+  function onWindowBlur() {
+    cancelDrag();
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) cancelDrag();
   }
 
   function bindDragListeners() {
     if (dragListenersBound) return;
     dragListenersBound = true;
-    window.addEventListener('pointermove', onPointerMove, { passive: false });
-    window.addEventListener('pointerup', onPointerUp);
-    window.addEventListener('pointercancel', onPointerCancel);
+
+    if (supportsPointerEvents) {
+      window.addEventListener('pointermove', onPointerMove, { passive: false });
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
+    } else {
+      window.addEventListener('mousemove', onFallbackMouseMove);
+      window.addEventListener('mouseup', onFallbackMouseUp);
+      window.addEventListener('touchmove', onFallbackTouchMove, { passive: false });
+      window.addEventListener('touchend', onFallbackTouchEnd);
+      window.addEventListener('touchcancel', onFallbackTouchCancel);
+    }
+
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
   }
 
   function unbindDragListeners() {
     if (!dragListenersBound) return;
     dragListenersBound = false;
-    window.removeEventListener('pointermove', onPointerMove, { passive: false });
-    window.removeEventListener('pointerup', onPointerUp);
-    window.removeEventListener('pointercancel', onPointerCancel);
+
+    if (supportsPointerEvents) {
+      window.removeEventListener('pointermove', onPointerMove, { passive: false });
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+    } else {
+      window.removeEventListener('mousemove', onFallbackMouseMove);
+      window.removeEventListener('mouseup', onFallbackMouseUp);
+      window.removeEventListener('touchmove', onFallbackTouchMove, { passive: false });
+      window.removeEventListener('touchend', onFallbackTouchEnd);
+      window.removeEventListener('touchcancel', onFallbackTouchCancel);
+    }
+
+    window.removeEventListener('blur', onWindowBlur);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  function finishDrag(commit) {
+    if (!drag) return;
+    var current = drag;
+    drag = null;
+    unbindDragListeners();
+
+    var target = commit ? current.target : null;
+
+    if (target) {
+      current.ghostEl.remove();
+      current.floatEl.remove();
+      current.pieceEl.classList.remove('is-dragging');
+      try {
+        placeFromTray(current.slot, current.shape, target.row, target.col);
+      } catch (error) {
+        reportClientError(error, 'placeFromTray');
+        state.busy = false;
+      }
+    } else {
+      returnPieceToTray(current);
+    }
+  }
+
+  function cancelDrag() {
+    if (!drag) return;
+    finishDrag(false);
   }
 
   function returnPieceToTray(current) {
@@ -820,15 +1003,64 @@
     }
   }
 
+  function tryStartDrag(target, clientX, clientY, pointerType, pointerId) {
+    try {
+      if (state.busy || state.gameOver || drag) return false;
+
+      // Anywhere inside a filled tray slot starts the drag — a much larger hit area
+      // than just the block cells themselves.
+      var slotEl = target && target.closest ? target.closest('.tray-slot') : null;
+      if (!slotEl) return false;
+
+      var slot = Number(slotEl.dataset.slot);
+      var shape = state.tray[slot];
+      if (!shape) return false;
+
+      var pieceEl = slotEl.querySelector('.tray-piece');
+      if (!pieceEl) return false;
+
+      startDrag(
+        { clientX: clientX, clientY: clientY, pointerType: pointerType, pointerId: pointerId },
+        slot,
+        shape,
+        pieceEl
+      );
+      return true;
+    } catch (error) {
+      reportClientError(error, 'startDrag');
+      cancelDrag();
+      return false;
+    }
+  }
+
   function handleTrayPointerDown(event) {
-    if (state.busy || state.gameOver || drag) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
-    var pieceEl = event.target.closest ? event.target.closest('.tray-piece') : null;
-    if (!pieceEl) return;
-    var slot = Number(pieceEl.dataset.slot);
-    if (!state.tray[slot]) return;
+    var started = tryStartDrag(event.target, event.clientX, event.clientY, event.pointerType || 'mouse', event.pointerId);
+    if (!started) return;
     event.preventDefault();
-    startDrag(event, slot, pieceEl);
+    if (trayEl.setPointerCapture && event.pointerId !== undefined) {
+      try {
+        trayEl.setPointerCapture(event.pointerId);
+      } catch (error) {
+        /* pointer capture is an enhancement; window listeners still receive the events */
+      }
+    }
+  }
+
+  function handleTrayMouseDown(event) {
+    if (supportsPointerEvents || event.button !== 0) return;
+    if (tryStartDrag(event.target, event.clientX, event.clientY, 'mouse', 'mouse')) {
+      event.preventDefault();
+    }
+  }
+
+  function handleTrayTouchStart(event) {
+    if (supportsPointerEvents) return;
+    var point = event.changedTouches && event.changedTouches[0];
+    if (!point) return;
+    if (tryStartDrag(event.target, point.clientX, point.clientY, 'touch', point.identifier)) {
+      if (event.cancelable) event.preventDefault();
+    }
   }
 
   /* ------------------------------------------------------------------ *
@@ -1248,7 +1480,35 @@
    * ------------------------------------------------------------------ */
 
   function bindEvents() {
-    trayEl.addEventListener('pointerdown', handleTrayPointerDown);
+    if (supportsPointerEvents) {
+      trayEl.addEventListener('pointerdown', handleTrayPointerDown);
+    } else {
+      trayEl.addEventListener('mousedown', handleTrayMouseDown);
+      trayEl.addEventListener('touchstart', handleTrayTouchStart, { passive: false });
+    }
+
+    // Stop the browser's native drag / text selection / long-press menu from
+    // interfering with block dragging.
+    document.addEventListener('dragstart', function (event) {
+      event.preventDefault();
+    });
+    var blockContextMenu = function (event) {
+      event.preventDefault();
+    };
+    trayEl.addEventListener('contextmenu', blockContextMenu);
+    boardEl.addEventListener('contextmenu', blockContextMenu);
+
+    window.addEventListener('error', function (event) {
+      var error = event.error && event.error.message ? event.error : { message: event.message || 'Uncaught error', stack: '' };
+      reportClientError(
+        error,
+        'window.error ' + (event.filename || '') + ':' + (event.lineno || 0) + ':' + (event.colno || 0)
+      );
+    });
+    window.addEventListener('unhandledrejection', function (event) {
+      var reason = event.reason && event.reason.message ? event.reason : { message: String(event.reason || 'Unhandled rejection'), stack: '' };
+      reportClientError(reason, 'unhandledrejection');
+    });
 
     themeBtn.addEventListener('click', function () {
       applyTheme(state.theme === 'dark' ? 'light' : 'dark');
@@ -1286,13 +1546,18 @@
     });
 
     window.addEventListener('resize', function () {
-      if (drag) onPointerCancel();
+      if (drag) cancelDrag();
     });
 
-    window.addEventListener('pointerdown', function unlockAudioOnce() {
+    var unlockAudioOnce = function () {
       sfx.unlock();
       window.removeEventListener('pointerdown', unlockAudioOnce);
-    }, { passive: true });
+      window.removeEventListener('mousedown', unlockAudioOnce);
+      window.removeEventListener('touchstart', unlockAudioOnce);
+    };
+    window.addEventListener('pointerdown', unlockAudioOnce, { passive: true });
+    window.addEventListener('mousedown', unlockAudioOnce, { passive: true });
+    window.addEventListener('touchstart', unlockAudioOnce, { passive: true });
 
     window.addEventListener('online', function () {
       refreshLeaderboard().then(function () {

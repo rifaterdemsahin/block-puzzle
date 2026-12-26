@@ -5,11 +5,17 @@ const { TableClient, odata } = require('@azure/data-tables');
 const { MAX_SCORE } = require('./validation');
 
 const TABLE_NAME = process.env.HIGHSCORES_TABLE_NAME || 'highscores';
+const ERRORS_TABLE_NAME = process.env.CLIENT_ERRORS_TABLE_NAME || 'clienterrors';
 const PARTITION_KEY = 'leaderboard';
+const ERRORS_PARTITION_KEY = 'errors';
 const TOP_N = 10;
+const MAX_CLIENT_ERRORS = 100;
 const ROW_KEY_SCORE_WIDTH = String(MAX_SCORE).length;
+const ROW_KEY_TIME_WIDTH = 13;
+const MAX_TIME = 9999999999999;
 
 let cachedClient = null;
+let cachedErrorsClient = null;
 const tablesEnsured = new WeakSet();
 
 function getConnectionString() {
@@ -20,20 +26,27 @@ function hasStorageConfig() {
   return Boolean(getConnectionString());
 }
 
-function getTableClient() {
-  if (cachedClient) return cachedClient;
-
+function createClient(tableName) {
   const connectionString = getConnectionString();
   if (!connectionString) {
     throw new Error('AZURE_STORAGE_CONNECTION_STRING is not configured.');
   }
+  return TableClient.fromConnectionString(connectionString, tableName);
+}
 
-  cachedClient = TableClient.fromConnectionString(connectionString, TABLE_NAME);
+function getTableClient() {
+  if (!cachedClient) cachedClient = createClient(TABLE_NAME);
   return cachedClient;
+}
+
+function getErrorsTableClient() {
+  if (!cachedErrorsClient) cachedErrorsClient = createClient(ERRORS_TABLE_NAME);
+  return cachedErrorsClient;
 }
 
 function resetTableClient() {
   cachedClient = null;
+  cachedErrorsClient = null;
 }
 
 async function ensureTable(client) {
@@ -59,8 +72,17 @@ async function ensureTable(client) {
  */
 function buildRowKey(score) {
   const invertedScore = String(MAX_SCORE - score).padStart(ROW_KEY_SCORE_WIDTH, '0');
-  const timestamp = Date.now().toString().padStart(13, '0');
+  const timestamp = Date.now().toString().padStart(ROW_KEY_TIME_WIDTH, '0');
   return `${invertedScore}-${timestamp}-${randomUUID().slice(0, 8)}`;
+}
+
+/**
+ * Same trick for client errors: an inverted timestamp as RowKey prefix means the
+ * newest error reports are the first entities returned.
+ */
+function buildErrorRowKey() {
+  const invertedTime = String(MAX_TIME - Date.now()).padStart(ROW_KEY_TIME_WIDTH, '0');
+  return `${invertedTime}-${randomUUID().slice(0, 8)}`;
 }
 
 function toScoreEntry(entity) {
@@ -112,14 +134,76 @@ async function saveScore({ name, score }) {
   return listTopScores();
 }
 
+async function logClientError(entry) {
+  const client = getErrorsTableClient();
+  await ensureTable(client);
+
+  await client.createEntity({
+    partitionKey: ERRORS_PARTITION_KEY,
+    rowKey: buildErrorRowKey(),
+    message: entry.message,
+    source: entry.source || '',
+    line: entry.line || 0,
+    column: entry.column || 0,
+    stack: entry.stack || '',
+    context: entry.context || '',
+    url: entry.url || '',
+    userAgent: entry.userAgent || '',
+    createdAt: entry.createdAt || new Date().toISOString()
+  });
+}
+
+async function listClientErrors(limit = 50) {
+  const client = getErrorsTableClient();
+  await ensureTable(client);
+
+  const cap = Math.min(Math.max(1, Number(limit) || 50), MAX_CLIENT_ERRORS);
+  const errors = [];
+  const pages = client
+    .listEntities({
+      queryOptions: {
+        filter: odata`PartitionKey eq ${ERRORS_PARTITION_KEY}`,
+        select: ['message', 'source', 'line', 'column', 'stack', 'context', 'url', 'userAgent', 'createdAt']
+      }
+    })
+    .byPage({ maxPageSize: cap });
+
+  for await (const page of pages) {
+    for (const entity of page) {
+      errors.push({
+        message: String(entity.message || ''),
+        source: String(entity.source || ''),
+        line: Number(entity.line) || 0,
+        column: Number(entity.column) || 0,
+        stack: String(entity.stack || ''),
+        context: String(entity.context || ''),
+        url: String(entity.url || ''),
+        userAgent: String(entity.userAgent || ''),
+        createdAt: typeof entity.createdAt === 'string' ? entity.createdAt : ''
+      });
+      if (errors.length >= cap) break;
+    }
+    if (errors.length >= cap) break;
+  }
+
+  return errors;
+}
+
 module.exports = {
   TABLE_NAME,
+  ERRORS_TABLE_NAME,
   PARTITION_KEY,
+  ERRORS_PARTITION_KEY,
   TOP_N,
+  MAX_CLIENT_ERRORS,
   getTableClient,
+  getErrorsTableClient,
   hasStorageConfig,
   resetTableClient,
   buildRowKey,
+  buildErrorRowKey,
   listTopScores,
-  saveScore
+  saveScore,
+  logClientError,
+  listClientErrors
 };
