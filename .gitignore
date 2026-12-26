@@ -1,0 +1,7 @@
+node_modules/
+api/local.settings.json
+.azurite/
+.azurite-debug.log
+swa-cli.config.json
+.DS_Store
+*.log
